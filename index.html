@@ -1,0 +1,110 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Card scanner</title>
+<style>
+:root{color-scheme:light dark;--a:#d62f45}
+body{font:16px system-ui;margin:0 auto;max-width:720px;padding:12px}
+#cam{position:relative}video{width:100%;display:block;border-radius:8px}
+#box{position:absolute;border:3px solid #fff;border-radius:4%;box-shadow:0 0 0 999px #0007;pointer-events:none}#cam{overflow:hidden}
+#box.hold{border-color:#ffd23f}
+button,input,select{font:inherit;padding:10px;margin:4px 0}button{cursor:pointer}.main{background:var(--a);color:#fff;border:0;border-radius:6px}
+label{display:block}label input,label select,#matches{width:100%;box-sizing:border-box}
+.scroll{overflow-x:auto}td,th{border-bottom:1px solid #8886;padding:6px;white-space:nowrap;text-align:left}
+</style>
+<h1>Card scanner</h1>
+<div id="cam"><video id="v" autoplay playsinline muted></video><div id="box"></div></div>
+<p id="msg" role="status">Starting camera…</p>
+<button class="main" id="snap">Capture</button> <button id="flip">Switch camera</button> <label><input type="checkbox" id="auto" checked style="width:auto"> Auto-capture</label>
+<div id="edit" hidden>
+<h2>Check the card</h2><div id="fields"></div>
+<button id="find">Find prices</button><select id="matches" aria-label="Matching products"></select>
+<p id="links"></p><div id="prices"></div>
+<button class="main" id="save">Save card</button> <button id="cancel">Discard</button>
+</div>
+<h2>This session</h2><button id="csv">Download CSV</button> <label><input type="checkbox" id="gs" style="width:auto"> Also add to Google Sheets</label>
+<div class="scroll"><table id="table"></table></div>
+<canvas id="c" hidden></canvas>
+<script>
+const $=id=>document.getElementById(id), v=$('v'), c=$('c');
+const COLS=['Timestamp','Game','Card Name','Set & Code','Language','Rarity','Raw Market Price (USD)','PSA 9 Price (USD)','PSA 10 Price (USD)','Source URL','Notes'];
+const F={game:'Game',name:'Card name',set:'Set name',code:'Set code',number:'Card number',rarity:'Rarity',language:'Language',variant:'Variant',notes:'Notes'};
+const P={raw:'Raw, near mint (USD)',psa9:'PSA 9, or generic grade 9 (USD)',psa10:'PSA 10 (USD)',url:'Source URL'};
+const make=(o,el)=>{for(const k in o)$(el).insertAdjacentHTML('beforeend',`<label>${o[k]}<input id="f_${k}"></label>`)};
+make(F,'fields');make(P,'prices');
+let rows=[];try{rows=JSON.parse(localStorage.cards||'[]')}catch{}
+let facing='environment',stream,prev,last,still=0,busy=false;
+const say=t=>$('msg').textContent=t;
+async function api(p,d){
+  const r=await fetch('/api/'+p,{method:'POST',headers:{'x-password':sessionStorage.pw||''},body:JSON.stringify(d)});
+  if(r.status===401){sessionStorage.pw=prompt('App password')||'';if(sessionStorage.pw)return api(p,d)}
+  const j=await r.json();if(!r.ok)throw Error(j.error);return j;
+}
+async function start(){
+  stream?.getTracks().forEach(t=>t.stop());
+  try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:facing},width:{ideal:1920},height:{ideal:1080}}});v.srcObject=stream;say('Fit the card in the frame and hold still.')}
+  catch(e){say('Camera unavailable: '+e.message+'. Allow access and open over HTTPS or localhost.')}
+}
+function rect(){
+  const W=v.videoWidth,H=v.videoHeight;let h=H*.85,w=h*63/88;
+  if(w>W*.85){w=W*.85;h=w*88/63}
+  const r={x:(W-w)/2,y:(H-h)/2,w,h};
+  Object.assign($('box').style,{left:r.x/W*100+'%',top:r.y/H*100+'%',width:w/W*100+'%',height:h/H*100+'%'});
+  return r;
+}
+const diff=(a,b)=>a.reduce((s,x,i)=>s+Math.abs(x-b[i]),0)/a.length;
+setInterval(()=>{
+  if(!v.videoWidth||busy)return;const r=rect();
+  c.width=63;c.height=88;const x=c.getContext('2d',{willReadFrequently:true});x.drawImage(v,r.x,r.y,r.w,r.h,0,0,63,88);
+  const d=x.getImageData(0,0,63,88).data,g=[];for(let i=0;i<d.length;i+=4)g.push((d[i]+d[i+1]+d[i+2])/3);
+  const detail=diff(g.slice(1),g.slice(0,-1));
+  still=prev&&diff(g,prev)<6&&detail>8?still+1:0;prev=g;
+  $('box').classList.toggle('hold',still>1);
+  if($('auto').checked&&still>=5&&(!last||diff(g,last)>18))capture();
+},200);
+async function capture(){
+  if(busy||!v.videoWidth)return;busy=true;last=prev;still=0;
+  const r=rect(),s=Math.min(1,1200/r.h);c.width=r.w*s;c.height=r.h*s;
+  c.getContext('2d').drawImage(v,r.x,r.y,r.w,r.h,0,0,c.width,c.height);
+  say('Reading card…');
+  try{
+    const card=await api('recognize',{image:c.toDataURL('image/jpeg',.9).split(',')[1]});
+    for(const k in F)$('f_'+k).value=card[k]||'';
+    for(const k in P)$('f_'+k).value='';
+    $('matches').replaceChildren();links();$('edit').hidden=false;say('Check the details, then find prices.');$('edit').scrollIntoView();
+  }catch(e){say(e.message+' Press Capture to retry.');busy=false}
+}
+const query=()=>['name','number','code','variant'].map(k=>$('f_'+k).value).filter((x,i,a)=>x&&a.indexOf(x)===i).join(' ')+($('f_language').value==='Japanese'?' Japanese':'');
+function links(){
+  const q=encodeURIComponent(query());
+  $('links').innerHTML=[['PriceCharting','https://www.pricecharting.com/search-products?type=prices&q='],['TCGplayer','https://www.tcgplayer.com/search/all/product?q='],['eBay sold','https://www.ebay.com/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw=']].map(([n,u])=>`<a href="${u+q}" target="_blank" rel="noopener">${n}</a>`).join(' &nbsp; ');
+}
+async function pick(){
+  for(const k in P)$('f_'+k).value='';
+  if(!$('matches').value)return;
+  try{const p=await api('price',{id:$('matches').value});for(const k in P)$('f_'+k).value=p[k];say('Prices loaded. Check the match is the right printing.')}catch(e){say(e.message)}
+}
+$('find').onclick=async()=>{
+  links();say('Searching…');
+  try{const list=await api('search',{q:query()});
+    $('matches').replaceChildren(new Option(list.length?'Choose the exact printing':'No matches: edit and search again',''),...list.map(p=>new Option(p['product-name']+' | '+p['console-name'],p.id)));say('Choose the matching product.')}
+  catch(e){say(e.message)}
+};
+$('matches').onchange=pick;
+function draw(){
+  $('table').replaceChildren(...[COLS,...rows].map((r,i)=>{const tr=document.createElement('tr');r.forEach(x=>{const td=document.createElement(i?'td':'th');td.textContent=x;tr.append(td)});return tr}));
+  try{localStorage.cards=JSON.stringify(rows)}catch{}
+}
+const close=()=>{$('edit').hidden=true;busy=false;say('Ready for the next card.')};
+$('save').onclick=async()=>{
+  const f=k=>$('f_'+k).value;
+  const row=[new Date().toISOString(),f('game'),f('name'),[f('set'),f('code')||f('number')].filter(Boolean).join(' · '),f('language'),f('rarity'),f('raw'),f('psa9'),f('psa10'),f('url'),[f('variant'),f('notes')].filter(Boolean).join('; ')];
+  rows.push(row);draw();close();
+  if($('gs').checked)try{await api('sync',{row});say('Added to Google Sheets.')}catch(e){say('Saved here, but Sheets sync failed: '+e.message)}
+};
+$('cancel').onclick=close;
+$('csv').onclick=()=>{
+  const cell=x=>'"'+String(x).replace(/^[=+\-@]/,"'$&").replace(/"/g,'""')+'"';
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+[COLS,...rows].map(r=>r.map(cell).join(',')).join('\r\n')],{type:'text/csv'}));a.download='cards.csv';a.click();
+};
+$('snap').onclick=capture;
+$('flip').onclick=()=>{facing=facing==='user'?'environment':'user';start()};
+draw();start();
+</script>
